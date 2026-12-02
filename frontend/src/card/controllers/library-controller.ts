@@ -121,7 +121,7 @@ export class LibraryController implements ReactiveController {
         this.activeTab = 'in_progress';
       } else if (!config?.hide_books) {
         this.activeTab = 'books';
-      } else if (!config?.hide_podcasts) {
+      } else if (!config.hide_podcasts) {
         this.activeTab = 'podcasts';
       }
     }
