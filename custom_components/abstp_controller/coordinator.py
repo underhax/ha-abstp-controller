@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast, override
 
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 from .api import AbstpApiClient, AbstpApiError, InProgressItem, MediaItem
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, LOGGER
+from .ha_typing import CoordinatorBase
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +44,7 @@ class AbstpData:
         return len(self.in_progress)
 
 
-class AbstpDataUpdateCoordinator(DataUpdateCoordinator[AbstpData]):
+class AbstpDataUpdateCoordinator(CoordinatorBase[AbstpData]):
     """Manage fetching and caching media catalog data from the abstp instance."""
 
     client: AbstpApiClient

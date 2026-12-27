@@ -43,6 +43,7 @@ from .const import (
     STREAM_PROXY_MODE_AUTO,
     STREAM_PROXY_MODE_NEVER,
 )
+from .ha_typing import update_reload_and_abort
 from .tracker import (
     filter_target_player_ids,
     is_supported_target_player,
@@ -303,7 +304,8 @@ class AbstpConfigFlow(ConfigFlow, domain=DOMAIN):
             if error_key:
                 errors["base"] = error_key
             else:
-                return self.async_update_reload_and_abort(
+                return update_reload_and_abort(
+                    self,
                     entry,
                     unique_id=url,
                     data_updates={

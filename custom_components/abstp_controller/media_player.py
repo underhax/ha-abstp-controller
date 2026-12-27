@@ -28,7 +28,6 @@ from homeassistant.helpers.device_registry import ChildDeviceInfo, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.restore_state import async_get
-from homeassistant.helpers.typing import UNDEFINED
 from homeassistant.util.dt import utcnow
 
 if TYPE_CHECKING:
@@ -70,6 +69,13 @@ from .const import (
     SERVICE_PLAY,
     SESSION_STARTUP_TIMEOUT,
 )
+from .ha_typing import (
+    UNSET,
+    async_resolve_media,
+    get_or_create_device,
+    update_device,
+    update_entity,
+)
 from .media_library import AbstpMediaLibrary
 from .services import async_stop_target_player, resolve_media_metadata
 from .tracker import filter_target_player_ids
@@ -90,6 +96,11 @@ def is_target_player_ready(hass: HomeAssistant, target_entity_id: str) -> bool:
     return True
 
 
+def _player_device_identifier(entry_id: str, target_entity_id: str) -> tuple[str, str]:
+    """Return the unique device registry identifier for a virtual media player."""
+    return (DOMAIN, f"{entry_id}_{target_entity_id}")
+
+
 class AbstpVirtualMediaPlayer(MediaPlayerEntity):
     """Virtual media player entity providing a dedicated facade for a target device."""
 
@@ -97,6 +108,8 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
     _tracker: SessionTracker
     _entry: ConfigEntry
     _target_entity_id: str
+    _player_name: str
+    _added_entity_registry_id: str | None
     _unsub_target_listener: Callable[[], None] | None
     _item_id: str | None
     _episode_id: str | None
@@ -105,8 +118,8 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
 
     entity_id: str
     registry_entry: er.RegistryEntry | None
-    _attr_has_entity_name: bool = False
-    _attr_name: str | None
+    _attr_has_entity_name: bool = True
+    _attr_name: str | None = None
     _attr_translation_key: str | None = None
     _attr_device_class: MediaPlayerDeviceClass | None = MediaPlayerDeviceClass.SPEAKER
     _attr_device_info: DeviceInfo | ChildDeviceInfo | None = None
@@ -142,12 +155,14 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
         entry: ConfigEntry,
         target_entity_id: str,
         friendly_name: str | None = None,
+        via_device_id: str | None = None,
     ) -> None:
         """Initialize the virtual player entity facade."""
         self.coordinator = coordinator
         self._tracker = tracker
         self._entry = entry
         self._target_entity_id = target_entity_id
+        self._added_entity_registry_id = None
         self._unsub_target_listener = None
         self._item_id = None
         self._episode_id = None
@@ -158,11 +173,14 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
             if hasattr(coordinator, "client")
             else None
         )
+        target_slug = target_entity_id.removeprefix("media_player.")
+        self._player_name = friendly_name or f"ABSTP {target_slug}"
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=DEFAULT_NAME,
+            identifiers={_player_device_identifier(entry.entry_id, target_entity_id)},
+            name=self._player_name,
             manufacturer="underhax",
             model="abstp",
+            via_device_id=via_device_id,
             configuration_url=client_base_url,
         )
         self._attr_available = (
@@ -171,11 +189,10 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
             and self._target_available
         )
 
-        target_slug = target_entity_id.removeprefix("media_player.")
         self._attr_unique_id = f"{entry.entry_id}_{target_entity_id}"
         self.entity_id = f"{ENTITY_ID_PREFIX_VIRTUAL_PLAYER}{target_slug}"
-        self._attr_has_entity_name = False
-        self._attr_name = friendly_name or f"ABSTP {target_slug}"
+        self._attr_has_entity_name = True
+        self._attr_name = None
 
         self._attr_extra_state_attributes = {
             ATTR_TARGET_PLAYER: self._target_entity_id,
@@ -190,6 +207,11 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
         return self._target_entity_id
 
     @property
+    def player_name(self) -> str:
+        """Return the display name assigned to this virtual player device."""
+        return self._player_name
+
+    @property
     def extra_restore_state_data(self) -> None:
         """Return no additional state because restore data is handled explicitly."""
         return None
@@ -198,12 +220,9 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
     async def async_internal_added_to_hass(self) -> None:
         """Register this entity as a restorable entity in Home Assistant."""
         await super().async_internal_added_to_hass()
-        if self.registry_entry is not None and self.name:
-            entity_registry = er.async_get(self.hass)
-            self.registry_entry = entity_registry.async_update_entity(
-                self.entity_id,
-                name=self.name,
-            )
+        self._added_entity_registry_id = (
+            self.registry_entry.id if self.registry_entry is not None else None
+        )
         async_get(self.hass).async_restore_entity_added(
             cast("RestoreEntity", cast("object", self))
         )
@@ -212,12 +231,27 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
     async def async_internal_will_remove_from_hass(self) -> None:
         """Unregister this entity as a restorable entity in Home Assistant."""
         state = self.hass.states.get(self.entity_id)
-        async_get(self.hass).async_restore_entity_removed(self.entity_id, state, None)
+        async_get(self.hass).async_restore_entity_removed(
+            self.entity_id,
+            state,
+            None,
+            self._added_entity_registry_id,
+        )
         await super().async_internal_will_remove_from_hass()
 
+    @callback
+    @override
+    def async_internal_entity_id_changed(self, old_entity_id: str) -> None:
+        """Track restored state under the updated entity ID."""
+        super().async_internal_entity_id_changed(old_entity_id)
+        async_get(self.hass).async_restore_entity_moved(
+            cast("RestoreEntity", cast("object", self)),
+            old_entity_id,
+        )
+
     async def async_get_last_state(self) -> State | None:
-        """Get the entity state recorded in previous Home Assistant run."""
-        stored_state = async_get(self.hass).last_states.get(self.entity_id)
+        """Get the entity state recorded in the previous Home Assistant run."""
+        stored_state = async_get(self.hass).async_get_stored_state(self.entity_id)
         if stored_state is None:
             return None
         return stored_state.state
@@ -680,7 +714,7 @@ class AbstpVirtualMediaPlayer(MediaPlayerEntity):
             return
 
         if media_source.is_media_source_id(media_id):
-            sourced_media = await media_source.async_resolve_media(
+            sourced_media = await async_resolve_media(
                 self.hass, media_id, self.entity_id
             )
             media_id = sourced_media.url
@@ -728,6 +762,23 @@ async def async_setup_entry(
         cast("Mapping[str, str]", raw_names) if isinstance(raw_names, Mapping) else {}
     )
 
+    client_base_url = (
+        getattr(coordinator.client, "base_url", None)
+        if hasattr(coordinator, "client")
+        else None
+    )
+    hub_identifier = (DOMAIN, entry.entry_id)
+    dev_reg = dr.async_get(hass)
+    hub_device = get_or_create_device(
+        dev_reg,
+        config_entry_id=entry.entry_id,
+        identifiers={hub_identifier},
+        name=DEFAULT_NAME,
+        manufacturer="underhax",
+        model="abstp",
+        configuration_url=client_base_url,
+    )
+
     entities: list[AbstpVirtualMediaPlayer] = []
     active_unique_ids: set[str] = set()
     for target_id in target_players:
@@ -745,14 +796,31 @@ async def async_setup_entry(
             entry=entry,
             target_entity_id=target_id,
             friendly_name=target_name,
+            via_device_id=hub_device.id,
         )
         if player.unique_id is not None:
             active_unique_ids.add(player.unique_id)
         entities.append(player)
 
-    dev_reg = dr.async_get(hass)
-    device_entry = dev_reg.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
-    device_id = device_entry.id if device_entry else None
+    player_device_ids: dict[str, str] = {}
+    active_device_identifiers: set[tuple[str, str]] = set()
+    for player in entities:
+        device_identifier = _player_device_identifier(
+            entry.entry_id, player.target_entity_id
+        )
+        active_device_identifiers.add(device_identifier)
+        player_device = get_or_create_device(
+            dev_reg,
+            config_entry_id=entry.entry_id,
+            identifiers={device_identifier},
+            name=player.player_name,
+            manufacturer="underhax",
+            model="abstp",
+            via_device_id=hub_device.id,
+            configuration_url=client_base_url,
+        )
+        if player.unique_id is not None:
+            player_device_ids[player.unique_id] = player_device.id
 
     ent_reg = er.async_get(hass)
     existing_entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
@@ -769,38 +837,72 @@ async def async_setup_entry(
                 matching_player = next(
                     (p for p in entities if p.unique_id == reg_entry.unique_id), None
                 )
+                target_device_id = (
+                    player_device_ids.get(reg_entry.unique_id)
+                    if reg_entry.unique_id
+                    else None
+                )
+                needs_migration = (
+                    target_device_id is not None
+                    and reg_entry.device_id != target_device_id
+                ) or not reg_entry.has_entity_name
                 new_device_id = (
-                    device_id
-                    if device_id is not None and reg_entry.device_id != device_id
-                    else UNDEFINED
+                    target_device_id
+                    if target_device_id is not None
+                    and reg_entry.device_id != target_device_id
+                    else UNSET
                 )
-                new_has_entity_name = False if reg_entry.has_entity_name else UNDEFINED
+                new_has_entity_name = True if not reg_entry.has_entity_name else UNSET
                 new_original_name = (
-                    matching_player.name
-                    if matching_player
-                    and matching_player.name
-                    and reg_entry.original_name != matching_player.name
-                    else UNDEFINED
+                    None
+                    if needs_migration or reg_entry.original_name is not None
+                    else UNSET
                 )
-                new_name = (
-                    matching_player.name
-                    if matching_player
-                    and matching_player.name
-                    and reg_entry.name != matching_player.name
-                    else UNDEFINED
+                clear_name = (needs_migration and reg_entry.name is not None) or (
+                    matching_player is not None
+                    and reg_entry.name is not None
+                    and reg_entry.name == matching_player.player_name
                 )
+                new_name = None if clear_name else UNSET
+                clear_area = needs_migration and reg_entry.area_id is not None
+                if clear_area and target_device_id is not None:
+                    target_device = dev_reg.async_get(target_device_id)
+                    if target_device is not None and target_device.area_id is None:
+                        _ = update_device(
+                            dev_reg,
+                            target_device_id,
+                            area_id=reg_entry.area_id,
+                        )
+                new_area_id = None if clear_area else UNSET
                 if (
-                    new_device_id is not UNDEFINED
-                    or new_has_entity_name is not UNDEFINED
-                    or new_original_name is not UNDEFINED
-                    or new_name is not UNDEFINED
+                    new_device_id is not UNSET
+                    or new_has_entity_name is not UNSET
+                    or new_original_name is not UNSET
+                    or new_name is not UNSET
+                    or new_area_id is not UNSET
                 ):
-                    _ = ent_reg.async_update_entity(
+                    _ = update_entity(
+                        ent_reg,
                         reg_entry.entity_id,
+                        area_id=new_area_id,
                         device_id=new_device_id,
                         has_entity_name=new_has_entity_name,
                         original_name=new_original_name,
                         name=new_name,
                     )
+
+    for device_entry in list(
+        dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+    ):
+        if (
+            hub_identifier not in device_entry.identifiers
+            and device_entry.identifiers.isdisjoint(active_device_identifiers)
+        ):
+            LOGGER.info(
+                "Removing obsolete virtual media player device: %s (%s)",
+                device_entry.name,
+                device_entry.id,
+            )
+            dev_reg.async_remove_device(device_entry.id)
 
     async_add_entities(entities, update_before_add=True)

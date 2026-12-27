@@ -43,6 +43,7 @@ from .const import (
     STREAM_PROXY_MODE_NEVER,
 )
 from .coordinator import get_coordinators, get_entry_components
+from .ha_typing import get_coordinator_config_entry
 
 
 class _ServiceRegistry(Protocol):
@@ -360,7 +361,7 @@ async def _async_start_and_dispatch_playback(
     )
     token = tracker.get_stream_token(session.session_id) or ""
     if proxy_mode is None:
-        config_entry = coordinator.config_entry
+        config_entry = get_coordinator_config_entry(coordinator)
         proxy_mode = (
             resolve_stream_proxy_mode(
                 cast("Mapping[str, object]", config_entry.options),
@@ -486,9 +487,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         fallback_speed = DEFAULT_SPEED
         proxy_mode = STREAM_PROXY_MODE_AUTO
-        if coordinator.config_entry is not None:
-            opts = cast("Mapping[str, object]", coordinator.config_entry.options)
-            entry_data = cast("Mapping[str, object]", coordinator.config_entry.data)
+        if (config_entry := get_coordinator_config_entry(coordinator)) is not None:
+            opts = cast("Mapping[str, object]", config_entry.options)
+            entry_data = cast("Mapping[str, object]", config_entry.data)
             raw_speed = opts.get(
                 CONF_DEFAULT_SPEED,
                 entry_data.get(CONF_DEFAULT_SPEED, DEFAULT_SPEED),

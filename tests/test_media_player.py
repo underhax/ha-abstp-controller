@@ -3,7 +3,7 @@
 from datetime import timedelta
 from logging import getLogger
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,12 +26,19 @@ from homeassistant.const import (
 from homeassistant.core import ServiceCall, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
+    area_registry as ar,
+)
+from homeassistant.helpers import (
     device_registry as dr,
 )
 from homeassistant.helpers import (
     entity_registry as er,
 )
+from homeassistant.helpers import (
+    restore_state as rs,
+)
 from homeassistant.helpers.entity_platform import EntityPlatform, PlatformData
+from homeassistant.util.dt import utcnow
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -61,6 +68,10 @@ from custom_components.abstp_controller.coordinator import (
     AbstpData,
     AbstpDataUpdateCoordinator,
 )
+from custom_components.abstp_controller.ha_typing import (
+    get_or_create_device,
+    update_entity,
+)
 from custom_components.abstp_controller.media_player import (
     AbstpVirtualMediaPlayer,
     async_setup_entry,
@@ -68,6 +79,71 @@ from custom_components.abstp_controller.media_player import (
 )
 from custom_components.abstp_controller.services import register_service
 from custom_components.abstp_controller.tracker import SessionTracker
+
+
+class _TypedEntityName(Protocol):
+    name: str | None
+
+
+class _TypedDeviceInfo(Protocol):
+    identifiers: set[tuple[str, str]]
+    name: str | None
+    via_device_id: str | None
+
+
+class _TestEntityRegistry(Protocol):
+    def async_get_or_create(
+        self,
+        domain: str,
+        platform: str,
+        unique_id: str,
+        **kwargs: object,
+    ) -> er.RegistryEntry: ...
+
+
+def _get_entity_name(entity: Entity) -> str | None:
+    return cast("_TypedEntityName", cast("object", entity)).name
+
+
+def _as_typed_device_info(info: object) -> _TypedDeviceInfo:
+    return cast("_TypedDeviceInfo", info)
+
+
+def _get_or_create_entity(
+    registry: er.EntityRegistry,
+    domain: str,
+    platform: str,
+    unique_id: str,
+    *,
+    config_entry: ConfigEntry,
+    device_id: str,
+    has_entity_name: bool | None = None,
+    original_name: str | None = None,
+) -> er.RegistryEntry:
+    kwargs: dict[str, object] = {
+        "config_entry": config_entry,
+        "device_id": device_id,
+    }
+    if has_entity_name is not None:
+        kwargs["has_entity_name"] = has_entity_name
+    if original_name is not None:
+        kwargs["original_name"] = original_name
+    typed_registry = cast("_TestEntityRegistry", cast("object", registry))
+    return typed_registry.async_get_or_create(domain, platform, unique_id, **kwargs)
+
+
+def _seed_restore_state(hass: HomeAssistant, states: list[State]) -> None:
+    """Seed HA restore state cache using typed core storage objects."""
+    restore_data = rs.async_get(hass)
+    restore_data.last_states_by_entity_id.clear()
+    restore_data.last_states_by_entity_registry_id.clear()
+    now = utcnow()
+    for state in states:
+        restore_data.last_states_by_entity_id[state.entity_id] = rs.StoredState(
+            state,
+            None,
+            now,
+        )
 
 
 def _mock_service(
@@ -179,6 +255,8 @@ async def test_async_setup_entry_creates_browser_and_target_facades(
     entry = MagicMock(spec=ConfigEntry)
     entry_id = "test_entry_facades"
     entry.entry_id = entry_id
+    entry.domain = DOMAIN
+    entry.disabled_by = None
     entry.options = {
         CONF_TARGET_PLAYERS: [
             "media_player.bedroom",
@@ -209,22 +287,50 @@ async def test_async_setup_entry_creates_browser_and_target_facades(
         _ = update_before_add
         added.extend(new)
 
-    await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
     assert len(added) == 2
+
+    dev_reg = dr.async_get(hass)
+    hub_device = dev_reg.async_get_device_by_identifier((DOMAIN, entry_id), entry_id)
+    assert hub_device is not None
 
     bedroom = added[0]
     assert isinstance(bedroom, AbstpVirtualMediaPlayer)
     assert bedroom.entity_id == f"{ENTITY_ID_PREFIX_VIRTUAL_PLAYER}bedroom"
     assert bedroom.unique_id == f"{entry_id}_media_player.bedroom"
-    assert bedroom.name == "Custom Bedroom Speaker"
+    assert bedroom.has_entity_name is True
+    assert _get_entity_name(bedroom) is None
+    assert bedroom.player_name == "Custom Bedroom Speaker"
     assert bedroom.target_entity_id == "media_player.bedroom"
+    assert isinstance(bedroom.device_info, dr.DeviceInfo)
+    bedroom_device = _as_typed_device_info(bedroom.device_info)
+    assert bedroom_device.identifiers == {(DOMAIN, f"{entry_id}_media_player.bedroom")}
+    assert bedroom_device.name == "Custom Bedroom Speaker"
+    assert bedroom_device.via_device_id == hub_device.id
 
     living_room = added[1]
     assert isinstance(living_room, AbstpVirtualMediaPlayer)
     assert living_room.entity_id == f"{ENTITY_ID_PREFIX_VIRTUAL_PLAYER}living_room"
     assert living_room.unique_id == f"{entry_id}_media_player.living_room"
-    assert living_room.name == "Living Room Station"
+    assert living_room.has_entity_name is True
+    assert _get_entity_name(living_room) is None
+    assert living_room.player_name == "Living Room Station"
     assert living_room.target_entity_id == "media_player.living_room"
+    assert isinstance(living_room.device_info, dr.DeviceInfo)
+    living_room_device = _as_typed_device_info(living_room.device_info)
+    assert living_room_device.identifiers == {
+        (DOMAIN, f"{entry_id}_media_player.living_room")
+    }
+    assert living_room_device.name == "Living Room Station"
+    assert living_room_device.via_device_id == hub_device.id
+
+    registered_bedroom = dev_reg.async_get_device_by_identifier(
+        (DOMAIN, f"{entry_id}_media_player.bedroom"),
+        entry_id,
+    )
+    assert registered_bedroom is not None
+    assert registered_bedroom.via_device_id == hub_device.id
 
 
 async def test_virtual_player_state_uses_configured_name_without_device_prefix(
@@ -260,13 +366,7 @@ async def test_virtual_player_state_uses_configured_name_without_device_prefix(
     }
     hass.states.async_set("media_player.bedroom", STATE_IDLE)
 
-    player = AbstpVirtualMediaPlayer(
-        coordinator=coordinator,
-        tracker=tracker,
-        entry=entry,
-        target_entity_id="media_player.bedroom",
-        friendly_name="Test Player",
-    )
+    dev_reg = dr.async_get(hass)
     platform = EntityPlatform(
         hass=hass,
         logger=getLogger(__name__),
@@ -277,20 +377,51 @@ async def test_virtual_player_state_uses_configured_name_without_device_prefix(
         entity_namespace=None,
     )
     platform.config_entry = entry
+
     with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        hub_device = get_or_create_device(
+            dev_reg,
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="Audiobookshelf Transcoder Proxy Controller",
+        )
+        player = AbstpVirtualMediaPlayer(
+            coordinator=coordinator,
+            tracker=tracker,
+            entry=entry,
+            target_entity_id="media_player.bedroom",
+            friendly_name="Test Player",
+            via_device_id=hub_device.id,
+        )
         await platform.async_add_entities([player], update_before_add=True)
 
     state = hass.states.get(player.entity_id)
     assert state is not None
+    assert state.state != STATE_UNAVAILABLE
     registry_entry = er.async_get(hass).async_get(player.entity_id)
     assert registry_entry is not None
-    assert registry_entry.has_entity_name is False
+    assert registry_entry.has_entity_name is True
     assert state.attributes["friendly_name"] == "Test Player"
-    assert player.has_entity_name is False
+    assert player.has_entity_name is True
+    assert _get_entity_name(player) is None
+    assert registry_entry.device_id is not None
+    player_device = dev_reg.async_get(registry_entry.device_id)
+    assert isinstance(player_device, dr.DeviceEntry)
+    assert player_device.name == "Test Player"
+    assert player_device.via_device_id == hub_device.id
     assert entry.options[CONF_TARGET_PLAYERS] == ["media_player.bedroom"]
     assert entry.options[CONF_PLAYER_FRIENDLY_NAMES] == {
         "media_player.bedroom": "Test Player",
     }
+
+    old_entity_id = player.entity_id
+    player.entity_id = "media_player.abstp_bedroom_renamed"
+    player.async_internal_entity_id_changed(old_entity_id)
+    restore_data = rs.async_get(hass)
+    assert old_entity_id not in restore_data.entities
+    assert cast("object", restore_data.entities[player.entity_id]) is player
+    player.entity_id = old_entity_id
+    player.async_internal_entity_id_changed("media_player.abstp_bedroom_renamed")
 
     await platform.async_remove_entity(player.entity_id)
 
@@ -298,7 +429,7 @@ async def test_virtual_player_state_uses_configured_name_without_device_prefix(
 async def test_async_setup_entry_cleans_up_orphaned_entities(
     hass: HomeAssistant,
 ) -> None:
-    """Test async_setup_entry removes obsolete entities from entity registry."""
+    """Test async_setup_entry removes obsolete entities and player devices."""
     client = MagicMock(spec=AbstpApiClient)
     client.base_url = "http://abstp.example.com:8099"
     coordinator = AbstpDataUpdateCoordinator(hass, client)
@@ -308,6 +439,8 @@ async def test_async_setup_entry_cleans_up_orphaned_entities(
     entry = MagicMock(spec=ConfigEntry)
     entry_id = "test_entry_cleanup"
     entry.entry_id = entry_id
+    entry.domain = DOMAIN
+    entry.disabled_by = None
     entry.options = {CONF_TARGET_PLAYERS: ["media_player.active_speaker"]}
     entry.data = {}
     entry.pref_disable_new_entities = False
@@ -315,14 +448,24 @@ async def test_async_setup_entry_cleans_up_orphaned_entities(
     hass.data[DOMAIN] = {entry_id: {"coordinator": coordinator, "tracker": tracker}}
 
     ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
     with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
-        old_entry = ent_reg.async_get_or_create(
+        obsolete_device = get_or_create_device(
+            dev_reg,
+            config_entry_id=entry_id,
+            identifiers={(DOMAIN, f"{entry_id}_media_player.obsolete_speaker")},
+            name="Obsolete Speaker",
+        )
+        old_entry = _get_or_create_entity(
+            ent_reg,
             domain="media_player",
             platform=DOMAIN,
             unique_id=f"{entry_id}_media_player.obsolete_speaker",
             config_entry=entry,
+            device_id=obsolete_device.id,
         )
     assert ent_reg.async_get(old_entry.entity_id) is not None
+    assert dev_reg.async_get(obsolete_device.id) is not None
 
     added: list[Entity] = []
 
@@ -330,14 +473,19 @@ async def test_async_setup_entry_cleans_up_orphaned_entities(
         _ = update_before_add
         added.extend(new)
 
-    await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
     assert ent_reg.async_get(old_entry.entity_id) is None
+    assert dev_reg.async_get(obsolete_device.id) is None
+    assert (
+        dev_reg.async_get_device_by_identifier((DOMAIN, entry_id), entry_id) is not None
+    )
 
 
 async def test_async_setup_entry_updates_existing_entities_registry_properties(
     hass: HomeAssistant,
 ) -> None:
-    """Test async_setup_entry resets device_id and syncs name in entity registry."""
+    """Test async_setup_entry migrates legacy entities to per-player devices."""
     client = MagicMock(spec=AbstpApiClient)
     client.base_url = "http://abstp.example.com:8099"
     coordinator = AbstpDataUpdateCoordinator(hass, client)
@@ -358,25 +506,33 @@ async def test_async_setup_entry_updates_existing_entities_registry_properties(
 
     hass.data[DOMAIN] = {entry_id: {"coordinator": coordinator, "tracker": tracker}}
 
+    area_reg = ar.async_get(hass)
+    living_room_area = area_reg.async_get_or_create("Living Room")
+
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
     with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
-        device = dev_reg.async_get_or_create(
+        hub_device = get_or_create_device(
+            dev_reg,
             config_entry_id=entry_id,
             identifiers={(DOMAIN, entry_id)},
             name="Audiobookshelf Transcoder Proxy Controller",
         )
-        existing_reg_entry = ent_reg.async_get_or_create(
+        existing_reg_entry = _get_or_create_entity(
+            ent_reg,
             domain="media_player",
             platform=DOMAIN,
             unique_id=f"{entry_id}_media_player.living_room",
             config_entry=entry,
-            device_id=device.id,
-            has_entity_name=True,
+            device_id=hub_device.id,
+            has_entity_name=False,
             original_name="Audiobookshelf Transcoder Proxy Controller sb TV",
         )
-        _ = ent_reg.async_update_entity(
-            existing_reg_entry.entity_id, name="Old Override"
+        _ = update_entity(
+            ent_reg,
+            existing_reg_entry.entity_id,
+            name="Old Override",
+            area_id=living_room_area.id,
         )
 
     added: list[Entity] = []
@@ -385,12 +541,77 @@ async def test_async_setup_entry_updates_existing_entities_registry_properties(
         _ = update_before_add
         added.extend(new)
 
-    await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
 
     updated_reg_entry = ent_reg.async_get(existing_reg_entry.entity_id)
     assert updated_reg_entry is not None
-    assert updated_reg_entry.device_id == device.id
-    assert updated_reg_entry.name == "sb TV"
+    assert updated_reg_entry.device_id is not None
+    assert updated_reg_entry.device_id != hub_device.id
+    player_device = dev_reg.async_get(updated_reg_entry.device_id)
+    assert isinstance(player_device, dr.DeviceEntry)
+    assert player_device.name == "sb TV"
+    assert player_device.via_device_id == hub_device.id
+    assert player_device.area_id == living_room_area.id
+    assert updated_reg_entry.has_entity_name is True
+    assert updated_reg_entry.name is None
+    assert updated_reg_entry.original_name is None
+    assert updated_reg_entry.area_id is None
+
+
+async def test_async_setup_entry_updates_existing_player_device_name(
+    hass: HomeAssistant,
+) -> None:
+    """Test setup updates an existing player device name from entry options."""
+    client = MagicMock(spec=AbstpApiClient)
+    client.base_url = "http://abstp.example.com:8099"
+    coordinator = AbstpDataUpdateCoordinator(hass, client)
+    coordinator.data = AbstpData(healthy=True, books=[], podcasts=[])
+    tracker = SessionTracker(hass, client)
+
+    entry = MagicMock(spec=ConfigEntry)
+    entry_id = "test_entry_rename_device"
+    entry.entry_id = entry_id
+    entry.domain = DOMAIN
+    entry.disabled_by = None
+    entry.options = {
+        CONF_TARGET_PLAYERS: ["media_player.living_room"],
+        CONF_PLAYER_FRIENDLY_NAMES: {"media_player.living_room": "sb TV"},
+    }
+    entry.data = {}
+    entry.pref_disable_new_entities = False
+
+    hass.data[DOMAIN] = {entry_id: {"coordinator": coordinator, "tracker": tracker}}
+
+    dev_reg = dr.async_get(hass)
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        hub_device = get_or_create_device(
+            dev_reg,
+            config_entry_id=entry_id,
+            identifiers={(DOMAIN, entry_id)},
+            name="Audiobookshelf Transcoder Proxy Controller",
+        )
+        existing_device = get_or_create_device(
+            dev_reg,
+            config_entry_id=entry_id,
+            identifiers={(DOMAIN, f"{entry_id}_media_player.living_room")},
+            name="Old TV Name",
+            via_device_id=hub_device.id,
+        )
+
+    added: list[Entity] = []
+
+    def add_entities(new: Iterable[Entity], update_before_add: bool = False) -> None:
+        _ = update_before_add
+        added.extend(new)
+
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
+
+    updated_device = dev_reg.async_get(existing_device.id)
+    assert isinstance(updated_device, dr.DeviceEntry)
+    assert updated_device.name == "sb TV"
+    assert updated_device.via_device_id == hub_device.id
 
 
 @pytest.mark.parametrize(
@@ -1170,34 +1391,31 @@ async def test_virtual_player_lifecycle_and_restore(hass: HomeAssistant) -> None
     )
     _attach_player_to_hass(player, hass)
 
-    mock_stored = MagicMock()
-    mock_stored.state = State(
-        "media_player.abstp_speaker",
-        STATE_PLAYING,
-        {
-            "media_title": "Restored Title",
-            "media_artist": "Restored Artist",
-            "item_id": "restored_book_id",
-            ATTR_PLAYBACK_SPEED: 1.75,
-            "volume_level": 0.6,
-            "is_volume_muted": False,
-        },
+    _seed_restore_state(
+        hass,
+        [
+            State(
+                "media_player.abstp_speaker",
+                STATE_PLAYING,
+                {
+                    "media_title": "Restored Title",
+                    "media_artist": "Restored Artist",
+                    "item_id": "restored_book_id",
+                    ATTR_PLAYBACK_SPEED: 1.75,
+                    "volume_level": 0.6,
+                    "is_volume_muted": False,
+                },
+            )
+        ],
     )
 
-    with patch(
-        "custom_components.abstp_controller.media_player.async_get"
-    ) as mock_async_get:
-        mock_restore_data = MagicMock()
-        mock_restore_data.last_states = {player.entity_id: mock_stored}
-        mock_async_get.return_value = mock_restore_data
-
-        await player.async_added_to_hass()
-        assert player.media_title == "Restored Title"
-        assert player.media_artist == "Restored Artist"
-        assert player.volume_level == 0.6
-        assert player.is_volume_muted is False
-        assert player.extra_state_attributes is not None
-        assert player.extra_state_attributes[ATTR_PLAYBACK_SPEED] == 1.75
+    await player.async_added_to_hass()
+    assert player.media_title == "Restored Title"
+    assert player.media_artist == "Restored Artist"
+    assert player.volume_level == 0.6
+    assert player.is_volume_muted is False
+    assert player.extra_state_attributes is not None
+    assert player.extra_state_attributes[ATTR_PLAYBACK_SPEED] == 1.75
 
     with patch.object(player, "async_write_ha_state") as mock_write:
         for listener in listeners:
@@ -1270,14 +1488,8 @@ async def test_session_stopped_dispatcher_handles_playback(
     )
     _attach_player_to_hass(player, hass)
 
-    with patch(
-        "custom_components.abstp_controller.media_player.async_get"
-    ) as mock_async_get:
-        mock_restore_data = MagicMock()
-        mock_restore_data.last_states = {}
-        mock_async_get.return_value = mock_restore_data
-
-        await player.async_added_to_hass()
+    _seed_restore_state(hass, [])
+    await player.async_added_to_hass()
 
     with patch.object(player, "async_write_ha_state") as mock_write:
         from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -1692,6 +1904,8 @@ async def test_async_setup_entry_handles_non_list_targets(
     entry = MagicMock(spec=ConfigEntry)
     entry_id = "test_entry_non_list_targets"
     entry.entry_id = entry_id
+    entry.domain = DOMAIN
+    entry.disabled_by = None
     entry.options = {CONF_TARGET_PLAYERS: raw_targets}
     entry.data = {}
 
@@ -1704,7 +1918,8 @@ async def test_async_setup_entry_handles_non_list_targets(
         _ = update_before_add
         added.extend(new)
 
-    await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
+    with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+        await async_setup_entry(hass, entry, cast("AddEntitiesCallback", add_entities))
 
     if isinstance(raw_targets, str):
         assert len(added) == 1
@@ -1746,26 +1961,23 @@ async def test_restore_numeric_attributes_and_episode_id(
     )
     _attach_player_to_hass(player, hass)
 
-    mock_stored = MagicMock()
-    mock_stored.state = State(
-        player.entity_id,
-        STATE_PLAYING,
-        {
-            "media_duration": 100.5,
-            "media_position": 42.0,
-            ATTR_ITEM_ID: "item_xyz",
-            ATTR_EPISODE_ID: "ep_restored",
-            ATTR_PLAYBACK_SPEED: 1.25,
-        },
+    _seed_restore_state(
+        hass,
+        [
+            State(
+                player.entity_id,
+                STATE_PLAYING,
+                {
+                    "media_duration": 100.5,
+                    "media_position": 42.0,
+                    ATTR_ITEM_ID: "item_xyz",
+                    ATTR_EPISODE_ID: "ep_restored",
+                    ATTR_PLAYBACK_SPEED: 1.25,
+                },
+            )
+        ],
     )
-    with patch(
-        "custom_components.abstp_controller.media_player.async_get"
-    ) as mock_async_get:
-        mock_restore_data = MagicMock()
-        mock_restore_data.last_states = {player.entity_id: mock_stored}
-        mock_async_get.return_value = mock_restore_data
-
-        await player.async_added_to_hass()
+    await player.async_added_to_hass()
 
     assert player.media_duration == 100
     assert player.media_position == 42

@@ -24,6 +24,7 @@ from .const import (
     MIN_SPEED,
     SPEED_STEP,
 )
+from .ha_typing import update_config_entry_options
 
 
 async def async_setup_entry(
@@ -90,7 +91,5 @@ class AbstpDefaultSpeedNumber(NumberEntity):
         """Update the default playback speed option in config entry."""
         new_options = {**self._entry.options, CONF_DEFAULT_SPEED: float(value)}
         self._attr_native_value = float(value)
-        _ = self.hass.config_entries.async_update_entry(
-            self._entry, options=new_options
-        )
+        _ = update_config_entry_options(self.hass, self._entry, new_options)
         self.async_write_ha_state()

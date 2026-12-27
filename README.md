@@ -5,7 +5,7 @@
 Audiobookshelf Transcoder Proxy Controller is a Home Assistant custom integration and Lovelace card for browsing an Audiobookshelf library through an [`audiobookshelf-transcoder-proxy` (`abstp`)](https://github.com/underhax/audiobookshelf-transcoder-proxy) and playing audiobooks or podcast episodes on Home Assistant media players. The integration creates a dedicated virtual media player for each selected physical player, tracks playback sessions, and provides controls for playback speed, seeking, volume, and mute.
 
 [![CI](https://github.com/underhax/ha-abstp-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/underhax/ha-abstp-controller/actions/workflows/ci.yml)
-[![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz/)
+[![Home Assistant Marketplace](https://img.shields.io/badge/Home%20Assistant-Marketplace-41BDF5.svg)](https://www.home-assistant.io/integrations/marketplace/)
 [![GitHub issues](https://img.shields.io/github/issues/underhax/ha-abstp-controller)](https://github.com/underhax/ha-abstp-controller/issues)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -13,24 +13,23 @@ Audiobookshelf Transcoder Proxy Controller is a Home Assistant custom integratio
 
 Tested with:
 
-- Home Assistant 2026.10.4
-- HACS 2.0.5
+- Home Assistant 2026.12.3
 
 The integration requires a separately deployed, reachable `abstp` and media player entities that support `PLAY_MEDIA`. `abstp` connects to Audiobookshelf using its configured URL and Audiobookshelf API key (`ABSTP_ABS_URL`, `ABSTP_ABS_API_KEY`). The Home Assistant integration uses a separate `abstp` proxy API secret. The official `abstp` Docker image includes FFmpeg; standalone deployments require FFmpeg to be installed separately.
 
 ## Installation
 
-Install the integration through HACS or use the built archive attached to a GitHub Release.
+Install the integration through the Home Assistant Marketplace or use the built archive attached to a GitHub Release.
 
 > [!CAUTION]
-> The source code archive does not contain the compiled Lovelace card bundle. Do not install a source archive or clone this repository directly into Home Assistant's `custom_components` directory. Use HACS or the built release archive instead.
+> The source code archive does not contain the compiled Lovelace card bundle. Do not install a source archive or clone this repository directly into Home Assistant's `custom_components` directory. Use the Home Assistant Marketplace or the built release archive instead.
 
-### HACS
+### Home Assistant Marketplace
 
-1. Open **HACS** and select **Custom repositories**.
-2. Add `https://github.com/underhax/ha-abstp-controller` as an **Integration** repository.
-3. Install **Audiobookshelf Transcoder Proxy Controller**.
-4. Restart Home Assistant.
+1. Open **Settings** > **Marketplace** in Home Assistant.
+2. In the upper-right corner, select **Add from link**.
+3. Under **GitHub link**, enter `https://github.com/underhax/ha-abstp-controller` and select **Add** (connect a GitHub account if prompted).
+4. Install **Audiobookshelf Transcoder Proxy Controller** and restart Home Assistant.
 
 ### Manual installation
 

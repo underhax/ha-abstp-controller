@@ -14,14 +14,6 @@ TEST_API_KEY = "test_proxy_secret_key_12345"
 TEST_DEFAULT_SPEED = 1.25
 
 
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(
-    enable_custom_integrations: None,
-) -> None:
-    """Enable custom integrations loading in tests."""
-    _ = enable_custom_integrations
-
-
 @pytest.fixture
 def mock_books() -> list[MediaItem]:
     """Return a fixture of mock audiobooks."""
